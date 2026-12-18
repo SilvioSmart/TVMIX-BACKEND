@@ -4,6 +4,7 @@ import adminVideoRoutes from "./admin-video.routes.js";
 import adminCategoryRoutes from "./admin-category.routes.js";
 import adminLiveStreamRoutes from "./admin-live-stream.routes.js";
 import adminUserRoutes from "./admin-user.routes.js";
+import archive from "./archive.js";
 import adminUploadRoutes from "./admin-upload.routes.js";
 import adminCatalogRoutes from "./admin-catalog.routes.js";
 import adminAppearanceRoutes from "./admin-appearance.routes.js";
@@ -37,6 +38,7 @@ router.get("/", requireRoleOrPermission(["EDITOR", "ADMIN"], ["CONTENT_VIEW", "C
 });
 
 router.use("/videos", canViewContent, adminVideoRoutes);
+router.use("/archive", canManageContent, archive);
 router.use("/uploads", canManageContent, adminUploadRoutes);
 router.use("/route-configs", canManageContent, adminRouteConfigRoutes);
 router.use("/catalog", canManageCatalog, adminCatalogRoutes);
