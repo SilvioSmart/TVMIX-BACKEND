@@ -1,5 +1,11 @@
 import { Router } from "express";
-import { ListObjectsV2Command } from "@aws-sdk/client-s3";
+import {
+  ListObjectsV2Command,
+  ListPartsCommand,
+  HeadObjectCommand,
+  AbortMultipartUploadCommand,
+} from "@aws-sdk/client-s3";
+import type { MediaUploadSession } from "@prisma/client";
 import { z } from "zod";
 import { prisma as db } from "../lib/prisma.js";
 import {
@@ -14,6 +20,118 @@ const router = Router();
 const root = r2Key("");
 const hls = r2Key("hls/");
 const table = db.archiveEntry;
+
+async function inspect(u: MediaUploadSession) {
+  const params = {
+    Bucket: r2Config.bucket,
+    Key: u.objectKey,
+    UploadId: u.multipartUploadId,
+  };
+  const parts: { partNumber: number; etag: string; size: number }[] = [];
+  let marker: string | undefined;
+  try {
+    do {
+      const page = await r2.send(
+        new ListPartsCommand({ ...params, PartNumberMarker: marker }),
+      );
+      for (const p of page.Parts ?? []) {
+        if (!p.PartNumber || !p.ETag || !p.Size)
+          throw new Error("Parte non valida");
+        if (
+          p.PartNumber <= u.totalParts &&
+          p.Size ===
+            Math.min(
+              u.partSize,
+              Number(u.size) - (p.PartNumber - 1) * u.partSize,
+            )
+        )
+          parts.push({ partNumber: p.PartNumber, etag: p.ETag, size: p.Size });
+      }
+      marker = page.NextPartNumberMarker;
+    } while (marker);
+    return { active: true, parts };
+  } catch (e) {
+    if (e instanceof Error && e.name === "NoSuchUpload")
+      return { active: false, parts: [] };
+    throw e;
+  }
+}
+
+router.post("/session", async (req, res) => {
+  const parsed = z
+    .object({
+      id: z.string().uuid(),
+      updatedAt: z.string().datetime(),
+      op: z.enum(["close", "abort", "resume", "restart"]),
+    })
+    .safeParse(req.body);
+  if (!parsed.success)
+    return res.status(400).json({ error: "Sessione non valida" });
+  const { id, updatedAt, op } = parsed.data;
+  const conflict = () =>
+    res
+      .status(409)
+      .json({ error: "Stato cambiato. Aggiorna la lista e riprova." });
+  try {
+    const where = {
+      id,
+      updatedAt: new Date(updatedAt),
+      status: { in: ["IN_PROGRESS", "FAILED"] as ("IN_PROGRESS" | "FAILED")[] },
+    };
+    const u = await db.mediaUploadSession.findFirst({ where });
+    if (!u) return conflict();
+    const scope = isOriginalObjectKey(u.objectKey)
+      ? "video"
+      : u.objectKey.startsWith(r2Key("news/tg9_video/"))
+        ? "tg9_video"
+        : null;
+    if (!scope) return res.status(400).json({ error: "Percorso non gestito" });
+    const { active, parts } = await inspect(u);
+    if (active !== (op === "resume" || op === "abort")) return conflict();
+    const params = { Bucket: r2Config.bucket, Key: u.objectKey };
+    if (op === "abort" || op === "close") {
+      if (active)
+        await r2.send(
+          new AbortMultipartUploadCommand({
+            ...params,
+            UploadId: u.multipartUploadId,
+          }),
+        );
+      const result = await db.mediaUploadSession.updateMany({
+        where,
+        data: { status: "ABORTED", abortedAt: new Date(), uploadedParts: [] },
+      });
+      return result.count ? res.json({ ok: true }) : conflict();
+    }
+    try {
+      await r2.send(new HeadObjectCommand(params));
+      return res
+        .status(409)
+        .json({ error: "File già esistente. Sovrascrittura bloccata." });
+    } catch (e) {
+      if (!(e instanceof Error && e.name === "NotFound")) throw e;
+    }
+    const changed = await db.mediaUploadSession.updateMany({
+      where,
+      data: {
+        status: active ? "IN_PROGRESS" : "FAILED",
+        uploadedParts: parts,
+        error: null,
+      },
+    });
+    if (!changed.count) return conflict();
+    return res.json({
+      scope,
+      session: { ...u, size: Number(u.size), uploadedParts: parts },
+    });
+  } catch {
+    return res
+      .status(502)
+      .json({
+        error: "Verifica R2 non riuscita. Aggiorna prima di riprovare.",
+      });
+  }
+});
 
 // Never enumerate individual HLS segments. Only index master playlists.
 async function scan() {
@@ -171,7 +289,6 @@ router.get("/", async (_req, res) => {
       references(),
       db.mediaUploadSession.findMany({
         where: { status: { in: ["IN_PROGRESS", "FAILED"] } },
-        select: { objectKey: true, status: true, updatedAt: true, size: true },
       }),
     ]);
     const rows = (await table.findMany()).map((e) => ({
@@ -186,17 +303,30 @@ router.get("/", async (_req, res) => {
         "/" +
         e.key.split("/").map(encodeURIComponent).join("/"),
     }));
-    res
-      .set("Cache-Control", "no-store")
-      .json({
-        rows,
-        uploads: uploads.map((u) => ({ ...u, size: Number(u.size) })),
-        absent: [...refs].filter(
-          ([key]) =>
-            !seen.has(key) &&
-            (!key.startsWith(hls) || key.endsWith("/master.m3u8")),
-        ),
-      });
+    res.set("Cache-Control", "no-store").json({
+      rows,
+      uploads: await Promise.all(
+        uploads.map(async (u) => {
+          const state = await inspect(u).catch(() => null);
+          return {
+            id: u.id,
+            fileName: u.fileName,
+            objectKey: u.objectKey,
+            status: u.status,
+            updatedAt: u.updatedAt,
+            size: Number(u.size),
+            total: u.totalParts,
+            active: state?.active ?? null,
+            count: state?.parts.length ?? 0,
+          };
+        }),
+      ),
+      absent: [...refs].filter(
+        ([key]) =>
+          !seen.has(key) &&
+          (!key.startsWith(hls) || key.endsWith("/master.m3u8")),
+      ),
+    });
   } catch {
     res
       .status(503)
@@ -292,12 +422,9 @@ router.post("/", async (req, res) => {
     }
     res.json({ ok: true });
   } catch {
-    res
-      .status(409)
-      .json({
-        error:
-          "Operazione non riuscita. Controlla eventuali cartelle duplicate.",
-      });
+    res.status(409).json({
+      error: "Operazione non riuscita. Controlla eventuali cartelle duplicate.",
+    });
   }
 });
 export default router;
