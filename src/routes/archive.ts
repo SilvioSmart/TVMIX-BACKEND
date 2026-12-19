@@ -19,6 +19,9 @@ import {
 const router = Router();
 const root = r2Key("");
 const hls = r2Key("hls/");
+const technical = (key: string) =>
+  key.startsWith(hls) || /\.m3u8(?:\/|$)/i.test(key);
+type Summary = { master: string; status: string; thumbnail: string | null };
 const table = db.archiveEntry;
 
 async function inspect(u: MediaUploadSession) {
@@ -125,11 +128,9 @@ router.post("/session", async (req, res) => {
       session: { ...u, size: Number(u.size), uploadedParts: parts },
     });
   } catch {
-    return res
-      .status(502)
-      .json({
-        error: "Verifica R2 non riuscita. Aggiorna prima di riprovare.",
-      });
+    return res.status(502).json({
+      error: "Verifica R2 non riuscita. Aggiorna prima di riprovare.",
+    });
   }
 });
 
@@ -142,6 +143,7 @@ async function scan() {
     ]),
   );
   const seen = new Set<string>();
+  const qualities = new Map<string, Set<string>>();
   const prefixes = [root];
   for (const Prefix of prefixes) {
     let token: string | undefined;
@@ -155,6 +157,14 @@ async function scan() {
         }),
       );
       for (const dir of page.CommonPrefixes ?? []) {
+        if (dir.Prefix && Prefix.startsWith(hls) && Prefix !== hls) {
+          const quality = dir.Prefix.slice(Prefix.length, -1);
+          if (/^\d+p$/i.test(quality)) {
+            const master = Prefix + "master.m3u8";
+            if (!qualities.has(master)) qualities.set(master, new Set());
+            qualities.get(master)!.add(quality);
+          }
+        }
         if (dir.Prefix && (!Prefix.startsWith(hls) || Prefix === hls))
           prefixes.push(dir.Prefix);
       }
@@ -197,9 +207,9 @@ async function scan() {
       token = page.NextContinuationToken;
     } while (token);
   }
-  return seen;
+  return { seen, qualities };
 }
-let pending: Promise<Set<string>> | undefined;
+let pending: ReturnType<typeof scan> | undefined;
 let expires = 0;
 function inventory() {
   if (!pending || Date.now() > expires) {
@@ -216,7 +226,7 @@ function inventory() {
   return pending;
 }
 
-async function references() {
+async function references(summaries?: Map<string, Summary>) {
   const refs = new Map<string, string[]>();
   function link(label: string, ...values: (string | null)[]) {
     for (const value of values) {
@@ -235,6 +245,8 @@ async function references() {
   }
   for (const v of await db.video.findMany({
     select: {
+      id: true,
+      processingStatus: true,
       title: true,
       published: true,
       sourceObjectKey: true,
@@ -242,7 +254,23 @@ async function references() {
       thumbnailUrl: true,
       hlsUrl: true,
     },
-  }))
+  })) {
+    if (summaries && v.sourceObjectKey) {
+      let master = hls + v.id + "/master.m3u8";
+      try {
+        const key = objectKeyFromPublicUrl(v.hlsUrl?.split(/[?#]/)[0]);
+        if (key?.startsWith(hls)) master = key;
+        else if (v.convertedObjectKey?.startsWith(hls))
+          master = v.convertedObjectKey;
+      } catch {
+        /* Mantieni il percorso standard del worker. */
+      }
+      summaries.set(v.sourceObjectKey, {
+        master,
+        status: v.processingStatus,
+        thumbnail: v.thumbnailUrl,
+      });
+    }
     link(
       (v.published ? "Pubblicato: " : "Libreria: ") + v.title,
       v.sourceObjectKey,
@@ -250,6 +278,7 @@ async function references() {
       v.thumbnailUrl,
       v.hlsUrl,
     );
+  }
   for (const n of await db.noticeArticle.findMany())
     link("9notice: " + n.title, n.imageObjectKey, n.imageUrl);
   for (const t of await db.tg9Video.findMany())
@@ -284,19 +313,35 @@ async function references() {
 
 router.get("/", async (_req, res) => {
   try {
-    const [seen, refs, uploads] = await Promise.all([
+    const summaries = new Map<string, Summary>();
+    const [{ seen, qualities }, refs, uploads] = await Promise.all([
       inventory(),
-      references(),
+      references(summaries),
       db.mediaUploadSession.findMany({
         where: { status: { in: ["IN_PROGRESS", "FAILED"] } },
       }),
     ]);
+    function summaryFor(info?: Summary) {
+      if (!info) return null;
+      const available = seen.has(info.master);
+      return {
+        status: info.status,
+        thumbnail: info.thumbnail,
+        available,
+        qualities: available
+          ? [...(qualities.get(info.master) ?? [])].sort(
+              (a, b) => parseInt(b) - parseInt(a),
+            )
+          : [],
+      };
+    }
     const rows = (await table.findMany()).map((e) => ({
       ...e,
       bytes: Number(e.bytes),
       refs: refs.get(e.key) ?? [],
       missing: !e.directory && !seen.has(e.key),
-      locked: e.key.startsWith(hls),
+      locked: technical(e.key),
+      media: summaryFor(summaries.get(e.key)),
       original: isOriginalObjectKey(e.key),
       url:
         r2Config.publicUrl +
@@ -383,9 +428,7 @@ router.post("/", async (req, res) => {
         rows.length !== ids.length ||
         rows.some(
           (e) =>
-            e.directory ||
-            e.key.startsWith(hls) ||
-            e.trash !== (op === "restore"),
+            e.directory || technical(e.key) || e.trash !== (op === "restore"),
         )
       )
         return res
